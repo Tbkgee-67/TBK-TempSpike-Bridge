@@ -168,7 +168,7 @@ class MainActivity : Activity() {
             }
             val details = StringBuilder("Discovered BLE services and characteristics:\\n")
             for (serviceItem in g.services) {
-                details.append("SERVICE ").append(serviceItem.uuid).append('\\n')
+                details.append("SERVICE ").append(serviceItem.uuid).append('\n')
                 for (characteristicItem in serviceItem.characteristics) {
                     val props = characteristicItem.properties
                     val flags = buildList {
@@ -179,7 +179,7 @@ class MainActivity : Activity() {
                         if ((props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) add("INDICATE")
                     }.joinToString(",")
                     details.append("  CHAR ").append(characteristicItem.uuid)
-                        .append(" [").append(flags).append("]").append('\\n')
+                        .append(" [").append(flags).append("]").append('\n')
                 }
             }
             val service = g.getService(serviceUuid)
