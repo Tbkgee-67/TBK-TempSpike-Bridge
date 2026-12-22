@@ -166,34 +166,53 @@ class MainActivity : Activity() {
                 runOnUiThread { log.text = "Service discovery failed ($statusCode)." }
                 return
             }
+            val details = StringBuilder("Discovered BLE services and characteristics:\\n")
+            for (serviceItem in g.services) {
+                details.append("SERVICE ").append(serviceItem.uuid).append('\\n')
+                for (characteristicItem in serviceItem.characteristics) {
+                    val props = characteristicItem.properties
+                    val flags = buildList {
+                        if ((props and BluetoothGattCharacteristic.PROPERTY_READ) != 0) add("READ")
+                        if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) add("WRITE")
+                        if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) add("WRITE_NO_RESPONSE")
+                        if ((props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) add("NOTIFY")
+                        if ((props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) add("INDICATE")
+                    }.joinToString(",")
+                    details.append("  CHAR ").append(characteristicItem.uuid)
+                        .append(" [").append(flags).append("]").append('\\n')
+                }
+            }
             val service = g.getService(serviceUuid)
             val notifyChar = service?.getCharacteristic(notifyUuid)
             if (service == null || notifyChar == null) {
-                runOnUiThread { log.text = "The TP960 service or notification characteristic was not found." }
+                runOnUiThread {
+                    status.text = "Bluetooth connected. TP960 protocol identification needed."
+                    log.text = details.toString()
+                }
                 return
             }
             try {
                 g.setCharacteristicNotification(notifyChar, true)
                 val descriptor = notifyChar.getDescriptor(cccdUuid)
                 if (descriptor == null) {
-                    runOnUiThread { log.text = "Notification descriptor not found." }
+                    runOnUiThread { log.text = details.append("\\nExpected notification descriptor not found.").toString() }
                     return
                 }
                 if (Build.VERSION.SDK_INT >= 33) {
                     val result = g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                    if (result != BluetoothGatt.GATT_SUCCESS) runOnUiThread { log.text = "Could not enable notifications ($result)." }
+                    if (result != BluetoothGatt.GATT_SUCCESS) runOnUiThread { log.text = details.append("\\nCould not enable notifications ($result).").toString() }
                 } else {
                     @Suppress("DEPRECATION")
                     descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     @Suppress("DEPRECATION")
-                    if (!g.writeDescriptor(descriptor)) runOnUiThread { log.text = "Could not enable notifications." }
+                    if (!g.writeDescriptor(descriptor)) runOnUiThread { log.text = details.append("\\nCould not enable notifications.").toString() }
                 }
                 runOnUiThread {
                     status.text = "Connected to TP960. Enabling live temperature notifications…"
-                    log.text = "Waiting for notification setup."
+                    log.text = details.append("\\nWaiting for notification setup.").toString()
                 }
             } catch (e: SecurityException) {
-                runOnUiThread { log.text = "Bluetooth permission error: \${e.message}" }
+                runOnUiThread { log.text = details.append("\\nBluetooth permission error: ${e.message}").toString() }
             }
         }
 
