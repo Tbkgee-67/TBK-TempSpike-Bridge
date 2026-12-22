@@ -6,6 +6,8 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
@@ -13,12 +15,12 @@ import android.bluetooth.le.ScanSettings
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -27,17 +29,25 @@ class MainActivity : Activity() {
     private lateinit var readings: TextView
     private lateinit var log: TextView
     private val adapter by lazy { BluetoothAdapter.getDefaultAdapter() }
+    private val handler = Handler(Looper.getMainLooper())
     private var scanning = false
     private var gatt: BluetoothGatt? = null
-    private val gattService = UUID.fromString("1086FFF0-3343-4817-8BB2-B32206336CE8")
+    private var connecting = false
+    private var hasValidTemperature = false
+
+    private val serviceUuid = UUID.fromString("1086FFF0-3343-4817-8BB2-B32206336CE8")
+    private val writeUuid = UUID.fromString("1086FFF1-3343-4817-8BB2-B32206336CE8")
+    private val notifyUuid = UUID.fromString("1086FFF2-3343-4817-8BB2-B32206336CE8")
+    private val cccdUuid = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
+    private val handshake = byteArrayOf(0x01, 0x09, 0x8A.toByte(), 0x7A, 0x13, 0xB7.toByte(), 0x3E, 0xD6.toByte(), 0x8B.toByte(), 0x67, 0xC2.toByte(), 0xA0.toByte())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        status = TextView(this).apply { textSize = 18f; text = "Ready to scan for TempSpike." }
-        readings = TextView(this).apply { textSize = 22f; text = "Meat: -- °C\nAmbient: -- °C\nProbe battery: --" }
-        log = TextView(this).apply { textSize = 13f; text = "TP960 bridge test build 0.1.0" }
-        val scan = Button(this).apply { text = "Scan for TP960"; setOnClickListener { requestAndScan() } }
-        val stop = Button(this).apply { text = "Stop scan"; setOnClickListener { stopScan() } }
+        status = TextView(this).apply { textSize = 18f; text = "Ready to connect to TempSpike." }
+        readings = TextView(this).apply { textSize = 21f; text = "Probe 1: --\nProbe 2: --\nProbe 3: --\nProbe 4: --\nBattery: --" }
+        log = TextView(this).apply { textSize = 13f; text = "TP960 bridge test build 0.2.0\nLive readings are not confirmed until a valid BLE notification arrives." }
+        val scan = Button(this).apply { text = "Connect to TP960"; setOnClickListener { requestAndScan() } }
+        val stop = Button(this).apply { text = "Disconnect / Stop"; setOnClickListener { disconnectAndStop() } }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 32, 24, 24)
@@ -47,6 +57,10 @@ class MainActivity : Activity() {
     }
 
     private fun requestAndScan() {
+        if (scanning || connecting || gatt != null) {
+            status.text = "A scan or connection is already active. Tap Disconnect / Stop first."
+            return
+        }
         val permissions = if (Build.VERSION.SDK_INT >= 31)
             arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -57,106 +71,270 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
         if (requestCode == 41 && results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) startScan()
-        else status.text = "Bluetooth permission is required to scan."
+        else status.text = "Bluetooth permission is required."
     }
 
     private fun startScan() {
-        if (adapter == null || adapter.bluetoothLeScanner == null) {
+        val scanner = adapter?.bluetoothLeScanner
+        if (scanner == null) {
             status.text = "Bluetooth LE is unavailable or Bluetooth is off."
             return
         }
         try {
-            adapter.bluetoothLeScanner.startScan(null,
-                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
+            scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
             scanning = true
-            status.text = "Scanning… Turn on the TP960 booster and keep it nearby."
+            status.text = "Scanning for TP960…"
+            log.text = "Keep the powered-on TP960 receiver nearby. Close the official ThermoPro app while testing."
         } catch (e: SecurityException) {
-            status.text = "Bluetooth permission error: ${e.message}"
+            status.text = "Bluetooth permission error: \${e.message}"
+        } catch (e: IllegalStateException) {
+            status.text = "Bluetooth scanner is busy. Wait a moment, then try again."
         }
     }
 
-    private fun stopScan() {
-        try { if (scanning) adapter.bluetoothLeScanner?.stopScan(callback) } catch (_: SecurityException) {}
+    private fun stopScanOnly() {
+        try { if (scanning) adapter.bluetoothLeScanner?.stopScan(callback) } catch (_: Exception) {}
         scanning = false
-        status.text = "Scan stopped."
+    }
+
+    private fun disconnectAndStop() {
+        stopScanOnly()
+        handler.removeCallbacksAndMessages(null)
+        try { gatt?.disconnect(); gatt?.close() } catch (_: Exception) {}
+        gatt = null
+        connecting = false
+        status.text = "Disconnected. Ready for a new scan."
+        log.text = "No live connection."
     }
 
     private val callback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val name = try { result.scanRecord?.deviceName ?: result.device.name ?: "" } catch (_: SecurityException) { "" }
-            if (!name.startsWith("TP96", true) && !name.contains("TempSpike", true)) return
+            val name = try {
+                result.scanRecord?.deviceName?.takeIf { it.isNotBlank() } ?: result.device.name.orEmpty()
+            } catch (_: SecurityException) { "" }
+            if (!name.startsWith("TP960", true) && !name.startsWith("TP96", true) && !name.contains("TempSpike", true)) return
+            if (connecting || gatt != null) return
+            stopScanOnly()
             runOnUiThread {
-                status.text = "Found $name (${result.rssi} dBm)"
-                log.text = "Bluetooth device detected. Checking advertised temperature data…"
+                status.text = "Found $name. Connecting…"
+                log.text = "Opening the active ThermoPro Bluetooth service."
             }
-            val manufacturer = result.scanRecord?.manufacturerSpecificData
-            if (manufacturer != null) {
-                for (i in 0 until manufacturer.size()) {
-                    val id = manufacturer.keyAt(i)
-                    val payload = manufacturer.valueAt(i)
-                    val frame = byteArrayOf((id and 0xff).toByte(), ((id shr 8) and 0xff).toByte()) + payload
-                    val decoded = decodeTp96(frame)
-                    if (decoded != null) runOnUiThread {
-                        readings.text = "Meat: ${decoded.meatC} °C (${cToF(decoded.meatC)} °F)\n" +
-                            "Ambient: ${decoded.ambientC} °C (${cToF(decoded.ambientC)} °F)\n" +
-                            "Probe: ${decoded.probe}   Battery: ${decoded.batteryPct}%"
-                        log.text = "Broadcast frame decoded; verify readings against a calibrated thermometer."
-                        status.text = "Receiving temperature broadcasts."
-                    }
-                }
-            }
-            if (name.startsWith("TP960", true) && gatt == null) tryConnect(result.device)
+            tryConnect(result.device)
         }
 
         override fun onScanFailed(errorCode: Int) {
-            runOnUiThread { status.text = "BLE scan failed ($errorCode)." }
+            scanning = false
+            runOnUiThread { status.text = "BLE scan failed ($errorCode). Tap Connect to TP960 to retry." }
         }
     }
-
-    private data class Temps(val probe: Int, val meatC: Int, val ambientC: Int, val batteryPct: Int)
-
-    private fun decodeTp96(frame: ByteArray): Temps? {
-        if (frame.size < 7) return null
-        val b = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
-        val probe = b.get(0).toInt() and 0xff
-        val meatRaw = b.getShort(1).toInt() and 0xffff
-        val batteryRaw = b.getShort(3).toInt() and 0xffff
-        val ambientRaw = b.getShort(5).toInt() and 0xffff
-        if (meatRaw == 0xffff || ambientRaw == 0xffff || meatRaw > 1000 || ambientRaw > 1000) return null
-        val battery = (52.317286 * kotlin.math.tanh(batteryRaw / 273.624277936 - 8.76485439394) + 51.06925)
-            .coerceIn(0.0, 100.0).roundToInt()
-        return Temps(probe + 1, meatRaw - 30, ambientRaw - 30, battery)
-    }
-
-    private fun cToF(c: Int) = (c * 9.0 / 5.0 + 32).roundToInt()
 
     private fun tryConnect(device: BluetoothDevice) {
         try {
-            status.text = "Found ${device.name ?: "TP960"}; checking active Bluetooth service…"
-            gatt = device.connectGatt(this, false, object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(g: BluetoothGatt, statusCode: Int, newState: Int) {
-                    if (newState == BluetoothProfile.STATE_CONNECTED) g.discoverServices()
-                    else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        g.close()
-                        if (gatt === g) gatt = null
-                    }
-                }
-                override fun onServicesDiscovered(g: BluetoothGatt, statusCode: Int) {
-                    val service = g.getService(gattService)
-                    runOnUiThread {
-                        log.text = if (service != null)
-                            "Active TP960 GATT service detected. Live readings still need handshake verification on this exact unit."
-                        else "Device found, but no known active service. Waiting for broadcast data."
-                    }
-                }
-            }, BluetoothDevice.TRANSPORT_LE)
+            connecting = true
+            gatt = if (Build.VERSION.SDK_INT >= 23)
+                device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            else device.connectGatt(this, false, gattCallback)
         } catch (e: SecurityException) {
-            runOnUiThread { log.text = "Connect permission error: ${e.message}" }
+            connecting = false
+            runOnUiThread { status.text = "Bluetooth connect permission error: \${e.message}" }
         }
     }
 
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, statusCode: Int, newState: Int) {
+            if (statusCode != BluetoothGatt.GATT_SUCCESS) {
+                runOnUiThread { status.text = "Bluetooth connection error ($statusCode). Try again." }
+                closeGatt(g)
+                return
+            }
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                connecting = false
+                runOnUiThread { status.text = "Connected. Discovering TP960 services…" }
+                try { g.discoverServices() } catch (e: SecurityException) {
+                    runOnUiThread { log.text = "Bluetooth permission error: \${e.message}" }
+                }
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                closeGatt(g)
+                runOnUiThread {
+                    status.text = if (hasValidTemperature) "Disconnected after receiving data." else "Disconnected before valid data arrived."
+                }
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, statusCode: Int) {
+            if (statusCode != BluetoothGatt.GATT_SUCCESS) {
+                runOnUiThread { log.text = "Service discovery failed ($statusCode)." }
+                return
+            }
+            val service = g.getService(serviceUuid)
+            val notifyChar = service?.getCharacteristic(notifyUuid)
+            if (service == null || notifyChar == null) {
+                runOnUiThread { log.text = "The TP960 service or notification characteristic was not found." }
+                return
+            }
+            try {
+                g.setCharacteristicNotification(notifyChar, true)
+                val descriptor = notifyChar.getDescriptor(cccdUuid)
+                if (descriptor == null) {
+                    runOnUiThread { log.text = "Notification descriptor not found." }
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    val result = g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    if (result != BluetoothGatt.GATT_SUCCESS) runOnUiThread { log.text = "Could not enable notifications ($result)." }
+                } else {
+                    @Suppress("DEPRECATION")
+                    descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION")
+                    if (!g.writeDescriptor(descriptor)) runOnUiThread { log.text = "Could not enable notifications." }
+                }
+                runOnUiThread {
+                    status.text = "Connected to TP960. Enabling live temperature notifications…"
+                    log.text = "Waiting for notification setup."
+                }
+            } catch (e: SecurityException) {
+                runOnUiThread { log.text = "Bluetooth permission error: \${e.message}" }
+            }
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, statusCode: Int) {
+            if (descriptor.uuid != cccdUuid) return
+            if (statusCode != BluetoothGatt.GATT_SUCCESS) {
+                runOnUiThread { log.text = "Could not subscribe to TP960 notifications ($statusCode)." }
+                return
+            }
+            runOnUiThread {
+                status.text = "Notifications enabled. Sending TP960 handshake…"
+                log.text = "Waiting for genuine temperature data from the receiver."
+            }
+            handler.postDelayed({ writeCommand(g, handshake) }, 250)
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            @Suppress("DEPRECATION")
+            val value = characteristic.value ?: return
+            handleNotification(characteristic.uuid, value)
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            handleNotification(characteristic.uuid, value)
+        }
+    }
+
+    private fun handleNotification(uuid: UUID, value: ByteArray) {
+        if (uuid != notifyUuid || value.isEmpty()) return
+        val command = value[0].toInt() and 0xff
+        when (command) {
+            0x30 -> parseTemperaturePacket(value)
+            0x01 -> runOnUiThread { log.text = "TP960 handshake response received. Waiting for temperature data…" }
+            0x41 -> runOnUiThread { log.text = "TP960 firmware response received." }
+            else -> runOnUiThread { log.text = "TP960 replied (command 0x\${command.toString(16)}). Waiting for temperature packet…" }
+        }
+    }
+
+    private fun writeCommand(g: BluetoothGatt, bytes: ByteArray) {
+        try {
+            val characteristic = g.getService(serviceUuid)?.getCharacteristic(writeUuid)
+            if (characteristic == null) {
+                runOnUiThread { log.text = "TP960 write characteristic not found." }
+                return
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                val result = g.writeCharacteristic(characteristic, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                if (result != BluetoothGatt.GATT_SUCCESS) runOnUiThread { log.text = "TP960 command write failed ($result)." }
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                @Suppress("DEPRECATION")
+                characteristic.value = bytes
+                @Suppress("DEPRECATION")
+                if (!g.writeCharacteristic(characteristic)) runOnUiThread { log.text = "TP960 command write failed." }
+            }
+        } catch (e: SecurityException) {
+            runOnUiThread { log.text = "Bluetooth permission error: \${e.message}" }
+        }
+    }
+
+    private fun parseTemperaturePacket(data: ByteArray) {
+        if (data.size < 7) {
+            runOnUiThread { log.text = "Received a short temperature packet (\${data.size} bytes); ignoring it." }
+            return
+        }
+        val battery = data[2].toInt() and 0xff
+        val unitIsF = (data[3].toInt() and 0xff) == 0x0C
+        val declaredCount = data[4].toInt() and 0xff
+        val count = if (declaredCount == 0) 4 else declaredCount.coerceIn(1, 4)
+        val output = StringBuilder()
+        var validCount = 0
+        for (i in 0 until count) {
+            val offset = 5 + i * 2
+            if (offset + 1 >= data.size) break
+            val raw1 = data[offset].toInt() and 0xff
+            val raw2 = data[offset + 1].toInt() and 0xff
+            val temp = decodeBcdTemperature(raw1, raw2)
+            output.append("Probe \${i + 1}: ")
+            when {
+                temp == null -> output.append("Not connected / unavailable")
+                else -> {
+                    validCount++
+                    val c = if (unitIsF) (temp - 32.0) * 5.0 / 9.0 else temp
+                    output.append("\${c.roundToInt()} °C (\${(c * 9.0 / 5.0 + 32.0).roundToInt()} °F)")
+                }
+            }
+            output.append('\n')
+        }
+        output.append("Battery: $battery%")
+        if (validCount == 0) {
+            runOnUiThread {
+                readings.text = output.toString()
+                status.text = "Connected, but no probe temperature is available."
+                log.text = "A valid temperature packet arrived, but no connected probe value was present."
+            }
+            return
+        }
+        hasValidTemperature = true
+        runOnUiThread {
+            readings.text = output.toString()
+            status.text = "Receiving live TP960 temperature data."
+            log.text = "Live notification received and decoded. Compare against a trusted thermometer before relying on it."
+        }
+        handler.postDelayed({ gatt?.let { writeCommand(it, byteArrayOf(0x20, 0x01, 0x0F, 0x30)) } }, 150)
+        handler.postDelayed({ gatt?.let { writeCommand(it, createTimestampSync()) } }, 350)
+    }
+
+    private fun decodeBcdTemperature(first: Int, second: Int): Double? {
+        if ((first == 0xff && second == 0xff) || (first == 0xdd && second == 0xdd) || (first == 0xee && second == 0xee)) return null
+        val negative = (first and 0x80) != 0
+        val hundreds = ((first and 0x70) ushr 4) * 100
+        val tens = (first and 0x0f) * 10
+        val ones = (second and 0xf0) ushr 4
+        val decimal = (second and 0x0f) / 10.0
+        val value = hundreds + tens + ones + decimal
+        return if (negative) -value else value
+    }
+
+    private fun createTimestampSync(): ByteArray {
+        val timestamp = (System.currentTimeMillis() / 1000L) - 1577808000L
+        val bytes = byteArrayOf(
+            0x28, 0x04,
+            ((timestamp shr 24) and 0xff).toByte(),
+            ((timestamp shr 16) and 0xff).toByte(),
+            ((timestamp shr 8) and 0xff).toByte(),
+            (timestamp and 0xff).toByte()
+        )
+        val checksum = bytes.sumOf { it.toInt() and 0xff } and 0xff
+        return bytes + byteArrayOf(checksum.toByte())
+    }
+
+    private fun closeGatt(g: BluetoothGatt) {
+        try { g.close() } catch (_: Exception) {}
+        if (gatt === g) gatt = null
+        connecting = false
+    }
+
     override fun onDestroy() {
-        stopScan()
+        stopScanOnly()
+        handler.removeCallbacksAndMessages(null)
         try { gatt?.close() } catch (_: Exception) {}
         gatt = null
         super.onDestroy()
