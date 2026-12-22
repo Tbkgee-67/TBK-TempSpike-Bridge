@@ -19,6 +19,8 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.UUID
@@ -34,6 +36,10 @@ class MainActivity : Activity() {
     private var gatt: BluetoothGatt? = null
     private var connecting = false
     private var hasValidTemperature = false
+    private var temperatureDisplay = "BOTH"
+    private var lastProbeC: Int? = null
+    private var lastAmbientC: Int? = null
+    private var lastBatteryMv: Int? = null
 
     private val serviceUuid = UUID.fromString("93bb7cab-eb14-c5a9-2354-a24f4df9330f")
     private val writeUuid = UUID.fromString("0000ff02-0000-1000-8000-00805f9b34fb")
@@ -43,15 +49,32 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        temperatureDisplay = getSharedPreferences("tp960_settings", MODE_PRIVATE)
+            .getString("temperature_display", "BOTH") ?: "BOTH"
         status = TextView(this).apply { textSize = 18f; text = "Ready to connect to TempSpike." }
-        readings = TextView(this).apply { textSize = 21f; text = "Probe 1: --\nProbe 2: --\nProbe 3: --\nProbe 4: --\nBattery: --" }
-        log = TextView(this).apply { textSize = 13f; text = "TP960 bridge test build 0.2.0\nLive readings are not confirmed until a valid BLE notification arrives." }
+        readings = TextView(this).apply { textSize = 21f; text = "Probe 1: --\nProbe 2: --\nProbe 3: --\nProbe 4: --\nAmbient: --\nBattery voltage: --" }
+        log = TextView(this).apply { textSize = 13f; text = "TP960 bridge test build 0.3.0\nLive readings are not confirmed until a valid BLE notification arrives." }
+        val unitsLabel = TextView(this).apply { text = "Temperature units"; textSize = 16f }
+        val units = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            val celsius = RadioButton(this@MainActivity).apply { id = 1; text = "°C" }
+            val fahrenheit = RadioButton(this@MainActivity).apply { id = 2; text = "°F" }
+            val both = RadioButton(this@MainActivity).apply { id = 3; text = "Both" }
+            addView(celsius); addView(fahrenheit); addView(both)
+            check(when (temperatureDisplay) { "C" -> 1; "F" -> 2; else -> 3 })
+            setOnCheckedChangeListener { _, checkedId ->
+                temperatureDisplay = when (checkedId) { 1 -> "C"; 2 -> "F"; else -> "BOTH" }
+                getSharedPreferences("tp960_settings", MODE_PRIVATE).edit()
+                    .putString("temperature_display", temperatureDisplay).apply()
+                renderReadings()
+            }
+        }
         val scan = Button(this).apply { text = "Connect to TP960"; setOnClickListener { requestAndScan() } }
         val stop = Button(this).apply { text = "Disconnect / Stop"; setOnClickListener { disconnectAndStop() } }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 32, 24, 24)
-            addView(status); addView(readings); addView(scan); addView(stop); addView(log)
+            addView(status); addView(unitsLabel); addView(units); addView(readings); addView(scan); addView(stop); addView(log)
         }
         setContentView(ScrollView(this).apply { addView(layout) })
     }
@@ -255,15 +278,12 @@ class MainActivity : Activity() {
             val batteryMv = (value[4].toInt() and 0xff) or
                 ((value[5].toInt() and 0xff) shl 8)
             val ambientC = (value[6].toInt() and 0xff) - 30
-            val probeF = (probeC * 9.0 / 5.0 + 32.0).roundToInt()
-            val ambientF = (ambientC * 9.0 / 5.0 + 32.0).roundToInt()
-
             hasValidTemperature = true
+            lastProbeC = probeC
+            lastAmbientC = ambientC
+            lastBatteryMv = batteryMv
             runOnUiThread {
-                readings.text = "Probe 1: $probeC °C ($probeF °F)\n" +
-                    "Probe 2: --\nProbe 3: --\nProbe 4: --\n" +
-                    "Ambient: $ambientC °C ($ambientF °F)\n" +
-                    "Battery voltage: ${batteryMv / 1000}.${(batteryMv % 1000).toString().padStart(3, '0')} V ($batteryMv mV)"
+                renderReadings()
                 status.text = "Receiving TP960 temperature data."
                 log.text = "Decoded observed 8-byte TP960 response. Raw FF01: $raw\n" +
                     "Probe and ambient readings should still be checked against a trusted thermometer."
@@ -274,6 +294,27 @@ class MainActivity : Activity() {
                 log.text = "Raw FF01 notification (${value.size} bytes): $raw"
             }
         }
+    }
+
+    private fun renderReadings() {
+        val probeC = lastProbeC
+        val ambientC = lastAmbientC
+        val batteryMv = lastBatteryMv
+        fun formatTemperature(celsius: Int?): String {
+            if (celsius == null) return "--"
+            val fahrenheit = (celsius * 9.0 / 5.0 + 32.0).roundToInt()
+            return when (temperatureDisplay) {
+                "C" -> "$celsius °C"
+                "F" -> "$fahrenheit °F"
+                else -> "$celsius °C ($fahrenheit °F)"
+            }
+        }
+        val batteryText = if (batteryMv == null) "--" else
+            "${batteryMv / 1000}.${(batteryMv % 1000).toString().padStart(3, '0')} V ($batteryMv mV)"
+        readings.text = "Probe 1: ${formatTemperature(probeC)}\n" +
+            "Probe 2: --\nProbe 3: --\nProbe 4: --\n" +
+            "Ambient: ${formatTemperature(ambientC)}\n" +
+            "Battery voltage: $batteryText"
     }
 
     private fun writeCommand(g: BluetoothGatt, bytes: ByteArray) {
