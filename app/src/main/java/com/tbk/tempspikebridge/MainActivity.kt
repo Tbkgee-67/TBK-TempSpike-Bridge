@@ -243,9 +243,36 @@ class MainActivity : Activity() {
     private fun handleNotification(uuid: UUID, value: ByteArray) {
         if (uuid != notifyUuid || value.isEmpty()) return
         val raw = value.joinToString(" ") { "%02X".format(it.toInt() and 0xff) }
-        runOnUiThread {
-            status.text = "TP960 notification received. Capturing response for decoder."
-            log.text = "Raw FF01 notification (${value.size} bytes): $raw"
+
+        // Observed TP960 8-byte response:
+        // 10 00 [probe temperature + 30] 00 [battery mV, little-endian] [ambient temperature + 30] 00
+        if (value.size == 8 &&
+            (value[0].toInt() and 0xff) == 0x10 &&
+            value[1].toInt() == 0 &&
+            value[3].toInt() == 0 &&
+            value[7].toInt() == 0) {
+            val probeC = (value[2].toInt() and 0xff) - 30
+            val batteryMv = (value[4].toInt() and 0xff) or
+                ((value[5].toInt() and 0xff) shl 8)
+            val ambientC = (value[6].toInt() and 0xff) - 30
+            val probeF = (probeC * 9.0 / 5.0 + 32.0).roundToInt()
+            val ambientF = (ambientC * 9.0 / 5.0 + 32.0).roundToInt()
+
+            hasValidTemperature = true
+            runOnUiThread {
+                readings.text = "Probe 1: $probeC °C ($probeF °F)\\n" +
+                    "Probe 2: --\\nProbe 3: --\\nProbe 4: --\\n" +
+                    "Ambient: $ambientC °C ($ambientF °F)\\n" +
+                    "Battery: $batteryMv mV"
+                status.text = "Receiving TP960 temperature data."
+                log.text = "Decoded observed 8-byte TP960 response. Raw FF01: $raw\\n" +
+                    "Probe and ambient readings should still be checked against a trusted thermometer."
+            }
+        } else {
+            runOnUiThread {
+                status.text = "TP960 notification received; packet format not yet recognized."
+                log.text = "Raw FF01 notification (${value.size} bytes): $raw"
+            }
         }
     }
 
