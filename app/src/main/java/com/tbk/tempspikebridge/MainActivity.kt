@@ -166,7 +166,7 @@ class MainActivity : Activity() {
                 runOnUiThread { log.text = "Service discovery failed ($statusCode)." }
                 return
             }
-            val details = StringBuilder("Discovered BLE services and characteristics:\\n")
+            val details = StringBuilder("Discovered BLE services and characteristics:\n")
             for (serviceItem in g.services) {
                 details.append("SERVICE ").append(serviceItem.uuid).append('\n')
                 for (characteristicItem in serviceItem.characteristics) {
@@ -195,24 +195,24 @@ class MainActivity : Activity() {
                 g.setCharacteristicNotification(notifyChar, true)
                 val descriptor = notifyChar.getDescriptor(cccdUuid)
                 if (descriptor == null) {
-                    runOnUiThread { log.text = details.append("\\nExpected notification descriptor not found.").toString() }
+                    runOnUiThread { log.text = details.append("\nExpected notification descriptor not found.").toString() }
                     return
                 }
                 if (Build.VERSION.SDK_INT >= 33) {
                     val result = g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                    if (result != BluetoothGatt.GATT_SUCCESS) runOnUiThread { log.text = details.append("\\nCould not enable notifications ($result).").toString() }
+                    if (result != BluetoothGatt.GATT_SUCCESS) runOnUiThread { log.text = details.append("\nCould not enable notifications ($result).").toString() }
                 } else {
                     @Suppress("DEPRECATION")
                     descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     @Suppress("DEPRECATION")
-                    if (!g.writeDescriptor(descriptor)) runOnUiThread { log.text = details.append("\\nCould not enable notifications.").toString() }
+                    if (!g.writeDescriptor(descriptor)) runOnUiThread { log.text = details.append("\nCould not enable notifications.").toString() }
                 }
                 runOnUiThread {
                     status.text = "Connected to TP960. Enabling live temperature notifications…"
-                    log.text = details.append("\\nWaiting for notification setup.").toString()
+                    log.text = details.append("\nWaiting for notification setup.").toString()
                 }
             } catch (e: SecurityException) {
-                runOnUiThread { log.text = details.append("\\nBluetooth permission error: ${e.message}").toString() }
+                runOnUiThread { log.text = details.append("\nBluetooth permission error: ${e.message}").toString() }
             }
         }
 
@@ -260,12 +260,12 @@ class MainActivity : Activity() {
 
             hasValidTemperature = true
             runOnUiThread {
-                readings.text = "Probe 1: $probeC °C ($probeF °F)\\n" +
-                    "Probe 2: --\\nProbe 3: --\\nProbe 4: --\\n" +
-                    "Ambient: $ambientC °C ($ambientF °F)\\n" +
-                    "Battery: $batteryMv mV"
+                readings.text = "Probe 1: $probeC °C ($probeF °F)\n" +
+                    "Probe 2: --\nProbe 3: --\nProbe 4: --\n" +
+                    "Ambient: $ambientC °C ($ambientF °F)\n" +
+                    "Battery voltage: ${batteryMv / 1000}.${(batteryMv % 1000).toString().padStart(3, '0')} V ($batteryMv mV)"
                 status.text = "Receiving TP960 temperature data."
-                log.text = "Decoded observed 8-byte TP960 response. Raw FF01: $raw\\n" +
+                log.text = "Decoded observed 8-byte TP960 response. Raw FF01: $raw\n" +
                     "Probe and ambient readings should still be checked against a trusted thermometer."
             }
         } else {
