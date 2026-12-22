@@ -35,11 +35,11 @@ class MainActivity : Activity() {
     private var connecting = false
     private var hasValidTemperature = false
 
-    private val serviceUuid = UUID.fromString("1086FFF0-3343-4817-8BB2-B32206336CE8")
-    private val writeUuid = UUID.fromString("1086FFF1-3343-4817-8BB2-B32206336CE8")
-    private val notifyUuid = UUID.fromString("1086FFF2-3343-4817-8BB2-B32206336CE8")
+    private val serviceUuid = UUID.fromString("93bb7cab-eb14-c5a9-2354-a24f4df9330f")
+    private val writeUuid = UUID.fromString("0000ff02-0000-1000-8000-00805f9b34fb")
+    private val notifyUuid = UUID.fromString("0000ff01-0000-1000-8000-00805f9b34fb")
     private val cccdUuid = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
-    private val handshake = byteArrayOf(0x01, 0x09, 0x8A.toByte(), 0x7A, 0x13, 0xB7.toByte(), 0x3E, 0xD6.toByte(), 0x8B.toByte(), 0x67, 0xC2.toByte(), 0xA0.toByte())
+    private val temperatureRequest = byteArrayOf(0x01, 0x00)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -117,7 +117,7 @@ class MainActivity : Activity() {
             stopScanOnly()
             runOnUiThread {
                 status.text = "Found $name. Connecting…"
-                log.text = "Opening the active ThermoPro Bluetooth service."
+                log.text = "Opening the TP960 TempSpike GATT service."
             }
             tryConnect(result.device)
         }
@@ -223,10 +223,10 @@ class MainActivity : Activity() {
                 return
             }
             runOnUiThread {
-                status.text = "Notifications enabled. Sending TP960 handshake…"
-                log.text = "Waiting for genuine temperature data from the receiver."
+                status.text = "Notifications enabled. Requesting TP960 temperature…"
+                log.text = "Sending documented temperature request 01 00 to FF02."
             }
-            handler.postDelayed({ writeCommand(g, handshake) }, 250)
+            handler.postDelayed({ writeCommand(g, temperatureRequest) }, 250)
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
@@ -242,12 +242,10 @@ class MainActivity : Activity() {
 
     private fun handleNotification(uuid: UUID, value: ByteArray) {
         if (uuid != notifyUuid || value.isEmpty()) return
-        val command = value[0].toInt() and 0xff
-        when (command) {
-            0x30 -> parseTemperaturePacket(value)
-            0x01 -> runOnUiThread { log.text = "TP960 handshake response received. Waiting for temperature data…" }
-            0x41 -> runOnUiThread { log.text = "TP960 firmware response received." }
-            else -> runOnUiThread { log.text = "TP960 replied (command 0x\${command.toString(16)}). Waiting for temperature packet…" }
+        val raw = value.joinToString(" ") { "%02X".format(it.toInt() and 0xff) }
+        runOnUiThread {
+            status.text = "TP960 notification received. Capturing response for decoder."
+            log.text = "Raw FF01 notification (${value.size} bytes): $raw"
         }
     }
 
